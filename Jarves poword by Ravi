@@ -1,0 +1,167 @@
+""" jarvis_all_in_one.py Usage:
+
+1. Set environment variables (see README section below).
+
+
+2. Install required packages (pip install -r requirements.txt).
+
+
+3. Run: python jarvis_all_in_one.py
+
+
+4. Interact via your Telegram bot (commands described below).
+
+
+
+Features:
+
+Telegram bot listener: receive commands like: /create topic=<text> source_url=<youtube_or_file_url> format=short
+
+Downloads video (yt-dlp), edits via ffmpeg, generates metadata using LLM, uploads to YouTube, posts to Buffer (for FB/IG/X/Pinterest), and notifies user. """
+
+
+import os import subprocess import json import time import logging from pathlib import Path from typing import List, Dict import uuid
+
+Networking / APIs
+
+import requests
+
+Telegram Bot
+
+from telegram import Update, Bot from telegram.ext import Updater, CommandHandler, CallbackContext
+
+Google YouTube
+
+from googleapiclient.discovery import build from googleapiclient.http import MediaFileUpload from google_auth_oauthlib.flow import InstalledAppFlow from google.auth.transport.requests import Request import pickle
+
+For simple metadata generation (fallback)
+
+import random
+
+---------- Configuration (ENV variables) ----------
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")            # Telegram bot token OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")            # Optional: for better metadata BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN")  # Optional: for multi-post GOOGLE_CLIENT_SECRETS = os.getenv("GOOGLE_CLIENT_SECRETS", "client_secret.json") YOUTUBE_TOKEN_PICKLE = os.getenv("YOUTUBE_TOKEN_PICKLE", "youtube_token.pickle") DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "downloads")) OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "outputs")) LOG_FILE = os.getenv("JARVIS_LOG", "jarvis.log")
+
+YouTube upload scopes
+
+YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+Create directories
+
+DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True) OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+Logging
+
+logging.basicConfig(filename=LOG_FILE, level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s') logger = logging.getLogger("jarvis")
+
+---------- Helper Utilities ----------
+
+def run_cmd(cmd: List[str], check=True): logger.info("RUN_CMD: " + " ".join(cmd)) proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) if proc.returncode != 0 and check: logger.error("Command failed: " + proc.stderr) raise RuntimeError(f"Command failed: {proc.stderr}") return proc.stdout
+
+def safe_filename(s: str): return "".join(c for c in s if c.isalnum() or c in (" ", "-", "_")).rstrip()
+
+---------- Download (yt-dlp) ----------
+
+def download_source(source_url: str, outdir: Path) -> Path: """ Downloads a video (supports local file paths or URLs) and returns local path. Requires yt-dlp installed on system. """ if os.path.exists(source_url): # already local file return Path(source_url)
+
+out_template = str(outdir / "%(title).100s.%(ext)s")
+cmd = ["yt-dlp", "-o", out_template, source_url]
+run_cmd(cmd)
+# find last downloaded file
+files = sorted(outdir.glob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
+if not files:
+    raise FileNotFoundError("Download failed or no files found in download dir.")
+logger.info(f"Downloaded file: {files[0]}")
+return files[0]
+
+---------- Metadata generation (simple/fallback + OpenAI if available) ----------
+
+def generate_metadata(topic: str, length: str = "short") -> Dict: """ Returns metadata dict: title, description, tags, hashtags. If OPENAI_API_KEY set, will attempt to call OpenAI. Otherwise fallback to template. """ logger.info(f"Generating metadata for topic='{topic}', length={length}") # Try OpenAI (simple request to completions if key available) if OPENAI_API_KEY: try: prompt = ( f"आप एक यूट्यूब वीडियो के लिए आकर्षक हिंदी मेटाडेटा बनाओ।\n" f"Topic: {topic}\nLength: {length}\n" "Return JSON with: title, description, tags (list), hashtags (list)." ) headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"} data = {"model": "gpt-4o-mini", "messages":[{"role":"user","content":prompt}], "max_tokens":400} # NOTE: OpenAI endpoint URL may vary. Here using Chat completions generic endpoint: resp = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=data, timeout=20) if resp.status_code == 200: text = resp.json()["choices"][0]["message"]["content"] # try parse JSON from response (user prompt asked JSON) try: obj = json.loads(text) logger.info("Metadata generated via OpenAI.") return obj except Exception as e: logger.warning("OpenAI returned non-JSON; will fallback to template.") else: logger.warning(f"OpenAI returned {resp.status_code}: {resp.text}") except Exception as e: logger.exception("OpenAI metadata generation failed, fallback to template.")
+
+# Fallback simple generator
+title = f"{topic} | शानदार क्लासिक कार्टून (हिंदी)"
+description = (
+    f"यह वीडियो '{topic}' पर आधारित है — पब्लिक डोमेन का क्लासिक कार्टून।\n\n"
+    "▶️ अगर आपको पसंद आये तो चैनल सब्सक्राइब करें: [Your Channel URL]\n"
+    "▶️ और शेयर करें ताकि और लोग भी देख सकें।\n\n"
+    "— Jarvis Auto-generated"
+)
+tags = [topic, "cartoon", "हिंदी", "public domain", "shorts"]
+hashtags = [f"#{topic.replace(' ','')}", "#Cartoon", "#HindiShorts"]
+logger.info("Metadata generated via fallback.")
+return {"title": title, "description": description, "tags": tags, "hashtags": hashtags}
+
+---------- Video editing with ffmpeg ----------
+
+def make_short(video_path: Path, output_path: Path, watermark: Path = None, subtitle_srt: Path = None): """ Convert input to 9:16 vertical short, add watermark and burn subtitles if provided. """ cmd = [ "ffmpeg", "-y", "-i", str(video_path) ] filters = [] # scale + crop center to 1080x1920 (if source smaller, it will scale) filters.append("scale=1080:-2") filters.append("crop=1080:1920") # subtitles vf = ",".join(filters) if subtitle_srt and subtitle_srt.exists(): vf = f"{vf},subtitles='{subtitle_srt}'" filter_complex = vf cmd += ["-vf", filter_complex] # overlay watermark if provided if watermark and watermark.exists(): # simpler approach: run separate overlay step intermediate = output_path.with_suffix(".intermediate.mp4") cmd1 = cmd + ["-c:v", "libx264", "-crf", "23", "-preset", "veryfast", str(intermediate)] run_cmd(cmd1) cmd2 = [ "ffmpeg", "-y", "-i", str(intermediate), "-i", str(watermark), "-filter_complex", "overlay=W-w-10:H-h-10", "-c:v", "libx264", "-crf", "23", "-preset", "veryfast", str(output_path) ] run_cmd(cmd2) if intermediate.exists(): intermediate.unlink() else: cmd += ["-c:v", "libx264", "-crf", "23", "-preset", "veryfast", str(output_path)] run_cmd(cmd) logger.info(f"Short created: {output_path}") return output_path
+
+def make_long(video_path: Path, output_path: Path, watermark: Path = None): """ Convert input to 16:9 long format with watermark. """ cmd = [ "ffmpeg", "-y", "-i", str(video_path), "-vf", "scale=1280:-2,pad=1280:720:(ow-iw)/2:(oh-ih)/2", "-c:v", "libx264", "-crf", "20", "-preset", "veryfast", str(output_path) ] run_cmd(cmd) if watermark and watermark.exists(): # overlay tmp = output_path.with_suffix(".tmp.mp4") os.rename(output_path, tmp) cmd2 = [ "ffmpeg", "-y", "-i", str(tmp), "-i", str(watermark), "-filter_complex", "overlay=W-w-10:H-h-10", "-c:v", "libx264", "-crf", "20", "-preset", "veryfast", str(output_path) ] run_cmd(cmd2) tmp.unlink() logger.info(f"Long created: {output_path}") return output_path
+
+---------- YouTube upload ----------
+
+def get_youtube_service(): creds = None if os.path.exists(YOUTUBE_TOKEN_PICKLE): with open(YOUTUBE_TOKEN_PICKLE, "rb") as f: creds = pickle.load(f) if not creds or not creds.valid: if creds and creds.expired and creds.refresh_token: creds.refresh(Request()) else: flow = InstalledAppFlow.from_client_secrets_file(GOOGLE_CLIENT_SECRETS, YOUTUBE_SCOPES) creds = flow.run_local_server(port=0) with open(YOUTUBE_TOKEN_PICKLE, "wb") as f: pickle.dump(creds, f) return build("youtube", "v3", credentials=creds)
+
+def upload_to_youtube(video_file: Path, title: str, description: str, tags: List[str], privacy: str = "public"): logger.info(f"Uploading to YouTube: {video_file}") youtube = get_youtube_service() body = {"snippet": {"title": title, "description": description, "tags": tags}, "status": {"privacyStatus": privacy}} media = MediaFileUpload(str(video_file), chunksize=-1, resumable=True) req = youtube.videos().insert(part="snippet,status", body=body, media_body=media) resp = None while resp is None: status, resp = req.next_chunk() if status: logger.info(f"Upload progress: {int(status.progress() * 100)}%") video_id = resp.get("id") logger.info(f"Uploaded to YouTube, videoId={video_id}") return f"https://youtu.be/{video_id}"
+
+---------- Buffer (social cross-post) ----------
+
+def post_to_buffer(access_token: str, text: str, media_path: Path = None, profiles: List[str] = None): """ Simple wrapper for Buffer create update. profiles is list of profile ids (Buffer specific). This is a placeholder; you must setup Buffer app & profiles and pass tokens/profile ids. """ if not access_token: logger.warning("No Buffer token provided; skipping social post.") return {"status": "skipped", "reason": "no_token"} url = "https://api.buffer.com/1/updates/create.json" data = {"text": text} if profiles: data["profile_ids[]"] = profiles files = {} if media_path and media_path.exists(): files["media[]"] = open(str(media_path), "rb") headers = {"Authorization": f"Bearer {access_token}"} resp = requests.post(url, headers=headers, data=data, files=files) if files: files["media[]"].close() logger.info(f"Buffer response: {resp.status_code} {resp.text}") return {"status_code": resp.status_code, "response": resp.text}
+
+---------- Notify user (Telegram) ----------
+
+def notify_user(bot: Bot, chat_id: int, text: str): try: bot.send_message(chat_id=chat_id, text=text) except Exception as e: logger.exception("Failed to notify user via Telegram.")
+
+---------- Main Worker / Orchestrator ----------
+
+def process_job(bot: Bot, chat_id: int, topic: str, source_url: str, out_format: str = "short"): job_id = str(uuid.uuid4())[:8] logger.info(f"Start job {job_id}: topic={topic}, source={source_url}, format={out_format}") notify_user(bot, chat_id, f"Job {job_id} started for topic: {topic}")
+
+try:
+    # 1) download
+    local_src = download_source(source_url, DOWNLOAD_DIR)
+
+    # 2) generate metadata
+    meta = generate_metadata(topic, length=out_format)
+    title = meta.get("title")
+    description = meta.get("description")
+    tags = meta.get("tags", [])
+
+    # 3) edit video
+    base_out = OUTPUT_DIR / f"{safe_filename(topic)}_{job_id}"
+    base_out.mkdir(parents=True, exist_ok=True)
+    out_video = base_out / ("short.mp4" if out_format == "short" else "long.mp4")
+    watermark_path = Path("watermark.png")
+    if out_format == "short":
+        make_short(local_src, out_video, watermark=watermark_path)
+    else:
+        make_long(local_src, out_video, watermark=watermark_path)
+
+    # 4) upload to YouTube
+    youtube_url = upload_to_youtube(out_video, title, description, tags)
+    notify_user(bot, chat_id, f"Uploaded to YouTube: {youtube_url}")
+
+    # 5) Buffer post (FB/IG/X/Pinterest in one go)
+    social_text = f"{title}\n\n{description}\n\n{ ' '.join(meta.get('hashtags',[])) }\n\nWatch: {youtube_url}"
+    buffer_resp = post_to_buffer(BUFFER_ACCESS_TOKEN or "", social_text, media_path=out_video, profiles=None)
+    notify_user(bot, chat_id, f"Posted to social (Buffer) — response: {buffer_resp}")
+
+    # 6) Final
+    notify_user(bot, chat_id, f"Job {job_id} complete ✅\nYouTube: {youtube_url}")
+
+except Exception as e:
+    logger.exception("Job failed.")
+    notify_user(bot, chat_id, f"Job {job_id} failed: {str(e)}")
+
+---------- Telegram Command Handler ----------
+
+def parse_args(text: str) -> Dict[str, str]: """ Expect command text like: /create topic=SomeTopic source_url=https://... format=short """ parts = text.split() d = {} for p in parts[1:]: if "=" in p: k,v = p.split("=",1) d[k.strip()] = v.strip() return d
+
+def cmd_create(update: Update, context: CallbackContext): chat_id = update.effective_chat.id text = update.message.text args = parse_args(text) topic = args.get("topic") or "Unknown Topic" source = args.get("source_url") or args.get("source") or "" fmt = args.get("format") or "short" bot = context.bot # start processing asynchronously (but within this script we spawn a new thread) from threading import Thread t = Thread(target=process_job, args=(bot, chat_id, topic, source, fmt)) t.start() update.message.reply_text(f"Received job: topic='{topic}', source='{source}', format='{fmt}'. Jarvis is working...")
+
+def cmd_help(update: Update, context: CallbackContext): help_text = ( "Jarvis Bot Commands:\n" "/create topic=<text> source_url=<url_or_localpath> format=short|long\n" "  - Example: /create topic=Motivation source_url=https://youtu.be/xyz format=short\n" "/help - show this message\n\n" "Notes:\n- Add your API tokens as environment variables before running.\n- You must configure Google OAuth for YouTube upload.\n" ) update.message.reply_text(help_text)
+
+---------- Main entry ----------
+
+def main(): if not TELEGRAM_TOKEN: print("Set TELEGRAM_TOKEN env var and restart.") return updater = Updater(token=TELEGRAM_TOKEN, use_context=True) dp = updater.dispatcher dp.add_handler(CommandHandler("create", cmd_create)) dp.add_handler(CommandHandler("help", cmd_help)) print("Jarvis Telegram Bot started. Use /help in your bot chat.") updater.start_polling() updater.idle()
+
+if name == "main": main()
+
